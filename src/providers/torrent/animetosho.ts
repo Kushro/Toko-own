@@ -73,7 +73,7 @@ const provider: TorrentProvider = {
     const hasExact = () => selectByTier(inputs, ctx).some(o => o.tier === 'A');
 
     if (ep > 0 && ids.eid) absorb(await fetchItems(`eid=${ids.eid}`), { exactEpisode: true, knownShow: true });
-    if (ids.aid && !hasExact()) absorb(await fetchItems(`aid=${ids.aid}`), { knownShow: true });
+    if (ids.aid && (ctx.finished || !hasExact())) absorb(await fetchItems(`aid=${ids.aid}`), { knownShow: true });
 
     if (!hasExact()) {
       const epStr = ep > 0 ? ` ${String(ep).padStart(2, '0')}` : '';
@@ -114,7 +114,18 @@ const provider: TorrentProvider = {
       });
     }
 
-    return results.slice(0, 30);
+    const MAX_RESULTS = 30;
+    const RESERVED_BATCH_SLOTS = 10;
+    if (results.length <= MAX_RESULTS) return results;
+    const tierA = picked.map((p, idx) => ({ tier: p.tier, r: results[idx] })).filter(x => x.tier === 'A').map(x => x.r);
+    const tierB = picked.map((p, idx) => ({ tier: p.tier, r: results[idx] })).filter(x => x.tier === 'B').map(x => x.r);
+    const tierC = picked.map((p, idx) => ({ tier: p.tier, r: results[idx] })).filter(x => x.tier === 'C').map(x => x.r);
+    const keptB = tierB.slice(0, RESERVED_BATCH_SLOTS);
+    const keptA = tierA.slice(0, MAX_RESULTS - keptB.length);
+    const rem = MAX_RESULTS - keptA.length - keptB.length;
+    const extraB = tierB.slice(keptB.length, keptB.length + rem);
+    const extraC = tierC.slice(0, Math.max(0, rem - extraB.length));
+    return [...keptA, ...keptB, ...extraB, ...extraC];
   },
 };
 

@@ -39,6 +39,89 @@ async function fetchRssItems(query: string): Promise<{ items: string[]; status: 
   return { items: [], status };
 }
 
+/**
+ * Parses nyaa.si HTML search table rows (`?f=0&c=1_0&q=...&s=seeders&o=desc`).
+ * Nyaa's RSS endpoint always sorts by upload date (newest 75 only) and ignores `s=seeders`, so years-old
+ * high-seeder batches like `[Erai-raws] No Game No Life - 01 ~ 12 [1080p][Multiple Subtitle]` never appear in RSS.
+ */
+export function parseHtmlPage(html: string, animeTitle: string, base = BASES[0]): RawRelease[] {
+  const out: RawRelease[] = [];
+  const rowRe = /<tr\s+class="([^"]+)"[^>]*>([\s\S]*?)<\/tr>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = rowRe.exec(html)) !== null) {
+    const cls = m[1].toLowerCase();
+    const row = m[2];
+    // Skip comment anchor (`/view/123#comments`) and grab the main title anchor (`/view/123`).
+    const titleMatch = row.match(/<a\s+href="\/view\/\d+"\s+title="([^"]+)"/i)
+      ?? row.match(/<a\s+href="\/view\/\d+"[^>]*>([^<]+)<\/a>/i);
+    if (!titleMatch) continue;
+    const torrentTitle = decodeEntities(titleMatch[1]).trim();
+    if (!torrentTitle) continue;
+    const hashMatch = row.match(/magnet:\?xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})/i);
+    const dlMatch = row.match(/href="(\/download\/\d+\.torrent)"/i);
+    const infoHash = hashMatch?.[1] ?? '';
+    const torrentUrl = dlMatch ? `${base}${dlMatch[1]}` : '';
+    if (!infoHash && !torrentUrl) continue;
+    const tsMatch = row.match(/data-timestamp="(\d+)"/i);
+    const publishedAt = tsMatch ? parseInt(tsMatch[1], 10) * 1000 : 0;
+    const cells = [...row.matchAll(/<td[^>]*class="text-center"[^>]*>([\s\S]*?)<\/td>/gi)]
+      .map(c => c[1].replace(/<[^>]+>/g, '').trim());
+    // Columns with class="text-center": [links, size, date, seeders, leechers, downloads]
+    const sizeIdx = cells.findIndex(c => /^\d+(?:[.,]\d+)?\s*[KMGT]i?B$/i.test(c));
+    const fileSize = sizeIdx >= 0 ? cells[sizeIdx] : '';
+    const numBase = sizeIdx >= 0 ? sizeIdx + 2 : Math.max(0, cells.length - 3);
+    const seeders = parseInt(cells[numBase] ?? '0', 10) || 0;
+    const leechers = parseInt(cells[numBase + 1] ?? '0', 10) || 0;
+    out.push({
+      animeTitle,
+      torrentTitle,
+      torrentUrl,
+      infoHash,
+      seeders,
+      leechers,
+      fileSize,
+      publishedAt,
+      trusted: cls.includes('success'),
+      remake: cls.includes('danger'),
+    });
+  }
+  return out;
+}
+
+/**
+ * One HTML search sorted by seeders descending (`s=seeders&o=desc`), surfacing well-seeded season batches and
+ * multi-sub packs for finished or older series that fell off the 75-item date-sorted RSS feed.
+ */
+async function fetchHtmlBySeeders(query: string, animeTitle: string): Promise<{ releases: RawRelease[]; status: FeedStatus }> {
+  let status: FeedStatus = 'error';
+  for (const base of BASES) {
+    const url = `${base}/?f=0&c=1_0&q=${encodeURIComponent(query)}&s=seeders&o=desc`;
+    try {
+      const res = await fetchResponse(url, {
+        headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' },
+        signal: AbortSignal.timeout(8000),
+      } as RequestInit);
+      if (res.status === 429) { status = 'limited'; continue; }
+      if (!res.ok) continue;
+      const text = await res.text();
+      if (!text.includes('torrent-list') && !text.includes('No results found') && !text.includes('<tr class=')) {
+        if (status !== 'limited') status = 'challenge';
+        continue;
+      }
+      return { releases: parseHtmlPage(text, animeTitle, base), status: 'ok' };
+    } catch { continue; }
+  }
+  return { releases: [], status };
+}
+
+/** Wrap multi-word titles in quotes (stripping punctuation that breaks exact-phrase search like `"No Game, No Life"`). */
+export function quotedQuery(title: string): string {
+  const clean = title.replace(/[".,!?;:()[\]{}]/g, ' ').replace(/\s+/g, ' ').trim();
+  return clean.includes(' ') ? `"${clean}"` : clean;
+}
+
+const MULTI_SUB_RE = /\b(multi[\s._-]?subs?|multi[\s._-]?subtitles?|multiple[\s._-]?subs?|multiple[\s._-]?subtitles?|m[\s._-]?subs?)\b/i;
+
 export interface RawRelease {
   animeTitle: string;
   torrentTitle: string;
@@ -187,6 +270,7 @@ const provider: TorrentProvider = {
       const { page, full } = await run(t, t);
       if (full && pageCutsEpisode(page, ctx, ep)) cutTitles.push(t);
     }
+    const phase1HadExact = hasExact();
     const cutMidEpisode = cutTitles.length > 0;
 
     // Phase 2: episode-numbered queries, when phase 1 did not reach the episode (an older one fell off the first
@@ -230,6 +314,30 @@ const provider: TorrentProvider = {
       }
     }
 
+    // Phase 4: seeders-sorted HTML search for finished / older shows (RSS is always date-sorted and caps at 75 items,
+    // hiding years-old high-seeder batches such as `[Erai-raws] No Game No Life - 01 ~ 12 [1080p][Multiple Subtitle]`).
+    // Skipped for airing shows whose episode is already on RSS page 1, so airing-show request counts stay unchanged.
+    if (!stopped && !ctx.notAired && (ctx.finished || !phase1HadExact)) {
+      const doneKeys = new Set<string>();
+      for (const t of titles.slice(0, 2)) {
+        const key = queryKey(t);
+        if (doneKeys.has(key)) continue;
+        doneKeys.add(key);
+        const q = quotedQuery(t);
+        const { releases, status } = await fetchHtmlBySeeders(q, t);
+        if (status === 'limited') { stopped = status; break; }
+        let added = 0;
+        for (const r of releases) {
+          const dedupKey = r.infoHash.toLowerCase() || r.torrentTitle;
+          if (seen.has(dedupKey)) continue;
+          seen.add(dedupKey);
+          raw.push(r);
+          added++;
+        }
+        if (added > 0) break;
+      }
+    }
+
     if (!raw.length && (stopped === 'limited' || lastStatus === 'challenge')) {
       throw new Error(stopped === 'limited'
         ? 'nyaa.si is rate-limiting requests; try again in a minute.'
@@ -268,16 +376,33 @@ const provider: TorrentProvider = {
       });
     }
 
-    // Tier, then the requested resolution, then trusted over plain over remake, then score, then peers.
+    // Tier, then the requested resolution, then trusted over plain over remake, then multi-sub preference when
+    // non-English subs are preferred, then score, then peers.
+    const wantNonEnSub = Boolean(opts.preferredLanguage && !/^en(?:g|-|$)/i.test(opts.preferredLanguage));
     const quality = (x: RawRelease) => (x.remake ? 2 : x.trusted ? 0 : 1);
+    const multiSubRank = (x: RawRelease) => (wantNonEnSub && MULTI_SUB_RE.test(x.torrentTitle) ? 0 : 1);
     results.sort((a, b) =>
       TIER_RANK[a.tier] - TIER_RANK[b.tier] ||
       Number(matchesResolution(b.raw.torrentTitle, opts.resolution)) - Number(matchesResolution(a.raw.torrentTitle, opts.resolution)) ||
       quality(a.raw) - quality(b.raw) ||
+      multiSubRank(a.raw) - multiSubRank(b.raw) ||
       (b.r.matchScore ?? 0) - (a.r.matchScore ?? 0) ||
       (b.r.peers ?? 0) - (a.r.peers ?? 0));
 
-    return results.slice(0, 50).map(x => x.r);
+    // Keep up to 50 releases, reserving room for top Tier B batches so 50+ Tier A singles never starve out seeded
+    // season/multi-sub packs.
+    const MAX_RESULTS = 50;
+    const RESERVED_BATCH_SLOTS = 15;
+    if (results.length <= MAX_RESULTS) return results.map(x => x.r);
+    const tierA = results.filter(x => x.tier === 'A');
+    const tierB = results.filter(x => x.tier === 'B');
+    const tierC = results.filter(x => x.tier === 'C');
+    const keptB = tierB.slice(0, RESERVED_BATCH_SLOTS);
+    const keptA = tierA.slice(0, MAX_RESULTS - keptB.length);
+    const remaining = MAX_RESULTS - keptA.length - keptB.length;
+    const extraB = tierB.slice(keptB.length, keptB.length + remaining);
+    const extraC = tierC.slice(0, Math.max(0, remaining - extraB.length));
+    return [...keptA, ...keptB, ...extraB, ...extraC].map(x => x.r);
   },
 };
 

@@ -39579,13 +39579,14 @@ function entryOf(node2) {
 async function fetchFacts(anilistId) {
   const root2 = await anilist(CHAIN_QUERY, anilistId);
   if (root2 === void 0) return void 0;
-  if (root2 === null) return { nextAiring: null, startYear: null, format: null, episodes: null, prequels: [] };
+  if (root2 === null) return { nextAiring: null, startYear: null, format: null, episodes: null, finished: false, prequels: [] };
   const next2 = Number(root2.nextAiringEpisode?.episode);
   const facts = {
     nextAiring: Number.isInteger(next2) && next2 > 0 ? next2 : null,
     startYear: Number.isInteger(root2.startDate?.year) ? root2.startDate.year : null,
     format: root2.format ?? null,
     episodes: Number.isInteger(root2.episodes) && root2.episodes > 0 ? root2.episodes : null,
+    finished: root2.status === "FINISHED",
     prequels: []
   };
   const seen = /* @__PURE__ */ new Set([anilistId]);
@@ -39815,6 +39816,7 @@ async function buildTierContext(opts, facts) {
     arcTokens: arcTokens(titles),
     showYears,
     singleEpisode,
+    finished: !!f?.finished,
     titleNumbers: titleNumbersOf(titles)
   };
 }
@@ -40073,6 +40075,76 @@ async function fetchRssItems(query) {
   }
   return { items: [], status };
 }
+function parseHtmlPage(html3, animeTitle, base = BASES7[0]) {
+  const out = [];
+  const rowRe = /<tr\s+class="([^"]+)"[^>]*>([\s\S]*?)<\/tr>/gi;
+  let m;
+  while ((m = rowRe.exec(html3)) !== null) {
+    const cls = m[1].toLowerCase();
+    const row = m[2];
+    const titleMatch = row.match(/<a\s+href="\/view\/\d+"\s+title="([^"]+)"/i) ?? row.match(/<a\s+href="\/view\/\d+"[^>]*>([^<]+)<\/a>/i);
+    if (!titleMatch) continue;
+    const torrentTitle = decodeEntities2(titleMatch[1]).trim();
+    if (!torrentTitle) continue;
+    const hashMatch = row.match(/magnet:\?xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})/i);
+    const dlMatch = row.match(/href="(\/download\/\d+\.torrent)"/i);
+    const infoHash = hashMatch?.[1] ?? "";
+    const torrentUrl = dlMatch ? `${base}${dlMatch[1]}` : "";
+    if (!infoHash && !torrentUrl) continue;
+    const tsMatch = row.match(/data-timestamp="(\d+)"/i);
+    const publishedAt = tsMatch ? parseInt(tsMatch[1], 10) * 1e3 : 0;
+    const cells = [...row.matchAll(/<td[^>]*class="text-center"[^>]*>([\s\S]*?)<\/td>/gi)].map((c) => c[1].replace(/<[^>]+>/g, "").trim());
+    const sizeIdx = cells.findIndex((c) => /^\d+(?:[.,]\d+)?\s*[KMGT]i?B$/i.test(c));
+    const fileSize = sizeIdx >= 0 ? cells[sizeIdx] : "";
+    const numBase = sizeIdx >= 0 ? sizeIdx + 2 : Math.max(0, cells.length - 3);
+    const seeders = parseInt(cells[numBase] ?? "0", 10) || 0;
+    const leechers = parseInt(cells[numBase + 1] ?? "0", 10) || 0;
+    out.push({
+      animeTitle,
+      torrentTitle,
+      torrentUrl,
+      infoHash,
+      seeders,
+      leechers,
+      fileSize,
+      publishedAt,
+      trusted: cls.includes("success"),
+      remake: cls.includes("danger")
+    });
+  }
+  return out;
+}
+async function fetchHtmlBySeeders(query, animeTitle) {
+  let status = "error";
+  for (const base of BASES7) {
+    const url = `${base}/?f=0&c=1_0&q=${encodeURIComponent(query)}&s=seeders&o=desc`;
+    try {
+      const res = await fetchResponse(url, {
+        headers: { "User-Agent": UA30, Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+        signal: AbortSignal.timeout(8e3)
+      });
+      if (res.status === 429) {
+        status = "limited";
+        continue;
+      }
+      if (!res.ok) continue;
+      const text3 = await res.text();
+      if (!text3.includes("torrent-list") && !text3.includes("No results found") && !text3.includes("<tr class=")) {
+        if (status !== "limited") status = "challenge";
+        continue;
+      }
+      return { releases: parseHtmlPage(text3, animeTitle, base), status: "ok" };
+    } catch {
+      continue;
+    }
+  }
+  return { releases: [], status };
+}
+function quotedQuery(title2) {
+  const clean3 = title2.replace(/[".,!?;:()[\]{}]/g, " ").replace(/\s+/g, " ").trim();
+  return clean3.includes(" ") ? `"${clean3}"` : clean3;
+}
+var MULTI_SUB_RE = /\b(multi[\s._-]?subs?|multi[\s._-]?subtitles?|multiple[\s._-]?subs?|multiple[\s._-]?subtitles?|m[\s._-]?subs?)\b/i;
 function decodeEntities2(s) {
   return s.replace(/&#(\d+);/g, (_, n) => String.fromCharCode(parseInt(n, 10))).replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCharCode(parseInt(n, 16))).replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 }
@@ -40162,6 +40234,7 @@ var provider23 = {
       const { page, full } = await run(t, t);
       if (full && pageCutsEpisode(page, ctx, ep)) cutTitles.push(t);
     }
+    const phase1HadExact = hasExact();
     const cutMidEpisode = cutTitles.length > 0;
     if (ep > 0 && !ctx.notAired && (cutMidEpisode || !hasExact())) {
       const ss = season ? pad2(season) : "";
@@ -40189,6 +40262,29 @@ var provider23 = {
           if (stopped) break outer;
           if (hasExact()) break outer;
         }
+      }
+    }
+    if (!stopped && !ctx.notAired && (ctx.finished || !phase1HadExact)) {
+      const doneKeys = /* @__PURE__ */ new Set();
+      for (const t of titles.slice(0, 2)) {
+        const key = queryKey(t);
+        if (doneKeys.has(key)) continue;
+        doneKeys.add(key);
+        const q = quotedQuery(t);
+        const { releases, status } = await fetchHtmlBySeeders(q, t);
+        if (status === "limited") {
+          stopped = status;
+          break;
+        }
+        let added = 0;
+        for (const r of releases) {
+          const dedupKey = r.infoHash.toLowerCase() || r.torrentTitle;
+          if (seen.has(dedupKey)) continue;
+          seen.add(dedupKey);
+          raw.push(r);
+          added++;
+        }
+        if (added > 0) break;
       }
     }
     if (!raw.length && (stopped === "limited" || lastStatus === "challenge")) {
@@ -40223,9 +40319,22 @@ var provider23 = {
         }
       });
     }
+    const wantNonEnSub = Boolean(opts.preferredLanguage && !/^en(?:g|-|$)/i.test(opts.preferredLanguage));
     const quality = (x) => x.remake ? 2 : x.trusted ? 0 : 1;
-    results.sort((a, b) => TIER_RANK[a.tier] - TIER_RANK[b.tier] || Number(matchesResolution(b.raw.torrentTitle, opts.resolution)) - Number(matchesResolution(a.raw.torrentTitle, opts.resolution)) || quality(a.raw) - quality(b.raw) || (b.r.matchScore ?? 0) - (a.r.matchScore ?? 0) || (b.r.peers ?? 0) - (a.r.peers ?? 0));
-    return results.slice(0, 50).map((x) => x.r);
+    const multiSubRank = (x) => wantNonEnSub && MULTI_SUB_RE.test(x.torrentTitle) ? 0 : 1;
+    results.sort((a, b) => TIER_RANK[a.tier] - TIER_RANK[b.tier] || Number(matchesResolution(b.raw.torrentTitle, opts.resolution)) - Number(matchesResolution(a.raw.torrentTitle, opts.resolution)) || quality(a.raw) - quality(b.raw) || multiSubRank(a.raw) - multiSubRank(b.raw) || (b.r.matchScore ?? 0) - (a.r.matchScore ?? 0) || (b.r.peers ?? 0) - (a.r.peers ?? 0));
+    const MAX_RESULTS = 50;
+    const RESERVED_BATCH_SLOTS = 15;
+    if (results.length <= MAX_RESULTS) return results.map((x) => x.r);
+    const tierA = results.filter((x) => x.tier === "A");
+    const tierB = results.filter((x) => x.tier === "B");
+    const tierC = results.filter((x) => x.tier === "C");
+    const keptB = tierB.slice(0, RESERVED_BATCH_SLOTS);
+    const keptA = tierA.slice(0, MAX_RESULTS - keptB.length);
+    const remaining = MAX_RESULTS - keptA.length - keptB.length;
+    const extraB = tierB.slice(keptB.length, keptB.length + remaining);
+    const extraC = tierC.slice(0, Math.max(0, remaining - extraB.length));
+    return [...keptA, ...keptB, ...extraB, ...extraC].map((x) => x.r);
   }
 };
 var nyaa_default = provider23;
@@ -40274,7 +40383,7 @@ var provider24 = {
     };
     const hasExact = () => selectByTier(inputs, ctx).some((o) => o.tier === "A");
     if (ep > 0 && ids.eid) absorb(await fetchItems(`eid=${ids.eid}`), { exactEpisode: true, knownShow: true });
-    if (ids.aid && !hasExact()) absorb(await fetchItems(`aid=${ids.aid}`), { knownShow: true });
+    if (ids.aid && (ctx.finished || !hasExact())) absorb(await fetchItems(`aid=${ids.aid}`), { knownShow: true });
     if (!hasExact()) {
       const epStr = ep > 0 ? ` ${String(ep).padStart(2, "0")}` : "";
       for (const title2 of buildSearchQueries(titles)) {
@@ -40308,7 +40417,18 @@ var provider24 = {
         matchScore: capByTier(Math.round(40 + epScore * 0.5 + Math.min(10, seeders / 10)), tier)
       });
     }
-    return results.slice(0, 30);
+    const MAX_RESULTS = 30;
+    const RESERVED_BATCH_SLOTS = 10;
+    if (results.length <= MAX_RESULTS) return results;
+    const tierA = picked.map((p, idx) => ({ tier: p.tier, r: results[idx] })).filter((x) => x.tier === "A").map((x) => x.r);
+    const tierB = picked.map((p, idx) => ({ tier: p.tier, r: results[idx] })).filter((x) => x.tier === "B").map((x) => x.r);
+    const tierC = picked.map((p, idx) => ({ tier: p.tier, r: results[idx] })).filter((x) => x.tier === "C").map((x) => x.r);
+    const keptB = tierB.slice(0, RESERVED_BATCH_SLOTS);
+    const keptA = tierA.slice(0, MAX_RESULTS - keptB.length);
+    const rem = MAX_RESULTS - keptA.length - keptB.length;
+    const extraB = tierB.slice(keptB.length, keptB.length + rem);
+    const extraC = tierC.slice(0, Math.max(0, rem - extraB.length));
+    return [...keptA, ...keptB, ...extraB, ...extraC];
   }
 };
 var animetosho_default = provider24;
@@ -40527,9 +40647,8 @@ var provider27 = {
     if (titles.length === 0) return [];
     const epPad = ep > 0 ? String(ep).padStart(2, "0") : "";
     const UA33 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
-    let xml2 = "";
-    for (const title2 of buildSearchQueries(titles)) {
-      const qStr = ep > 0 ? `${title2} ${epPad}` : title2;
+    const xmlPages = [];
+    const fetchXml = async (qStr) => {
       const url = `${BASE11}/api/torznab/api?t=search&q=${encodeURIComponent(qStr)}`;
       try {
         const res = await fetchResponse(url, {
@@ -40538,52 +40657,60 @@ var provider27 = {
         });
         if (res.ok) {
           const text3 = await res.text();
-          if (text3.includes("<item>")) {
-            xml2 = text3;
-            break;
-          }
+          if (text3.includes("<item>")) return text3;
         }
       } catch {
-        continue;
+      }
+      return null;
+    };
+    const queries = buildSearchQueries(titles);
+    for (const title2 of queries) {
+      const hit = await fetchXml(ep > 0 ? `${title2} ${epPad}` : title2);
+      if (hit) {
+        xmlPages.push(hit);
+        break;
       }
     }
-    if (!xml2) return [];
-    const $2 = loadHtml(xml2);
+    if (ep > 0 && queries.length > 0) {
+      const broad = await fetchXml(queries[0]);
+      if (broad) xmlPages.push(broad);
+    }
+    if (xmlPages.length === 0) return [];
     const results = [];
     const seenUrls = /* @__PURE__ */ new Set();
-    $2.find("item").each((_, item) => {
-      const title2 = $2(item).find("title").first().text().trim();
-      const magnetUrl = $2(item).find("link").first().text().trim() || $2(item).find("enclosure").attr("url") || "";
-      if (!magnetUrl || !magnetUrl.startsWith("magnet:") || seenUrls.has(magnetUrl)) return;
-      if (ep > 0) {
-        if (isBatchTitle(title2)) return;
-        if (scoreEpisodeMatch(title2, ep) === 0) return;
-      }
-      seenUrls.add(magnetUrl);
-      const sizeStr = $2(item).find("size").text().trim() || $2(item).find('torznab\\:attr[name="size"]').attr("value");
-      const seedersStr = $2(item).find('torznab\\:attr[name="seeders"]').attr("value");
-      const leechersStr = $2(item).find('torznab\\:attr[name="leechers"]').attr("value");
-      const size = sizeStr ? parseInt(sizeStr, 10) : void 0;
-      const seeders = seedersStr ? parseInt(seedersStr, 10) : void 0;
-      const leechers = leechersStr ? parseInt(leechersStr, 10) : void 0;
-      const peers = (seeders || 0) + (leechers || 0);
-      results.push({
-        source: "nekobt",
-        url: magnetUrl,
-        quality: normalizeQuality(title2),
-        headers: {},
-        subtitles: [],
-        sourceType: "torrent",
-        audioLanguage: "ja",
-        torrentTitle: title2,
-        seeders,
-        leechers,
-        peers: peers > 0 ? peers : void 0,
-        fileSize: formatSize2(size)
+    for (const xml2 of xmlPages) {
+      const $2 = loadHtml(xml2);
+      $2.find("item").each((_, item) => {
+        const title2 = $2(item).find("title").first().text().trim();
+        const magnetUrl = $2(item).find("link").first().text().trim() || $2(item).find("enclosure").attr("url") || "";
+        if (!magnetUrl || !magnetUrl.startsWith("magnet:") || seenUrls.has(magnetUrl)) return;
+        if (ep > 0 && scoreEpisodeMatch(title2, ep) === 0) return;
+        seenUrls.add(magnetUrl);
+        const sizeStr = $2(item).find("size").text().trim() || $2(item).find('torznab\\:attr[name="size"]').attr("value");
+        const seedersStr = $2(item).find('torznab\\:attr[name="seeders"]').attr("value");
+        const leechersStr = $2(item).find('torznab\\:attr[name="leechers"]').attr("value");
+        const size = sizeStr ? parseInt(sizeStr, 10) : void 0;
+        const seeders = seedersStr ? parseInt(seedersStr, 10) : void 0;
+        const leechers = leechersStr ? parseInt(leechersStr, 10) : void 0;
+        const peers = (seeders || 0) + (leechers || 0);
+        results.push({
+          source: "nekobt",
+          url: magnetUrl,
+          quality: normalizeQuality(title2),
+          headers: {},
+          subtitles: [],
+          sourceType: "torrent",
+          audioLanguage: "ja",
+          torrentTitle: title2,
+          seeders,
+          leechers,
+          peers: peers > 0 ? peers : void 0,
+          fileSize: formatSize2(size)
+        });
       });
-    });
+    }
     results.sort((a, b) => (b.seeders ?? 0) - (a.seeders ?? 0));
-    return results.slice(0, 15);
+    return results.slice(0, 20);
   }
 };
 var nekobt_default = provider27;

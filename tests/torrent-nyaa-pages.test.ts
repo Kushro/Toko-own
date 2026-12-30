@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import nyaa, { pageCutsEpisode, queryKey, type RawRelease } from '../src/providers/torrent/nyaa';
+import nyaa, { pageCutsEpisode, parseHtmlPage, queryKey, quotedQuery, type RawRelease } from '../src/providers/torrent/nyaa';
 import { buildTierContext } from '../src/utils/torrent/tiers';
 
 // Real nyaa feeds (2026-11-15) for every query the provider makes for Magical Explorer 05 / 06 and Overgeared 04,
@@ -126,4 +126,89 @@ test('a page is cut only when it ends inside the episode release wave', async ()
   expect(pageCutsEpisode(filler(0, 75, 7), ctx, 5)).toBe(false);
   // Unknown dates: assume cut.
   expect(pageCutsEpisode(filler(0, 75, 5).map(r => ({ ...r, publishedAt: 0 })), ctx, 5)).toBe(true);
+});
+
+const SAMPLE_HTML = `
+<table class="torrent-list"><tbody>
+  <tr class="success">
+    <td><a href="/?c=1_2" title="Anime - English-translated"></a></td>
+    <td colspan="2">
+      <a href="/view/1067393#comments" class="comments">4</a>
+      <a href="/view/1067393" title="[Erai-raws] No Game No Life - 01 ~ 12 [1080p][Multiple Subtitle]">[Erai-raws] No Game No Life - 01 ~ 12 [1080p][Multiple Subtitle]</a>
+    </td>
+    <td class="text-center">
+      <a href="/download/1067393.torrent"></a>
+      <a href="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&amp;dn=x"></a>
+    </td>
+    <td class="text-center">14.8 GiB</td>
+    <td class="text-center" data-timestamp="1534521520">2018-08-17 15:58</td>
+    <td class="text-center">16</td>
+    <td class="text-center">2</td>
+    <td class="text-center">5400</td>
+  </tr>
+  <tr class="danger">
+    <td><a href="/?c=1_2"></a></td>
+    <td colspan="2"><a href="/view/1609908" title="[Tenrai-Sensei] No Game No Life S1+OVAs+Movie [BD][1080p]">x</a></td>
+    <td class="text-center"><a href="/download/1609908.torrent"></a><a href="magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"></a></td>
+    <td class="text-center">9.0 GiB</td>
+    <td class="text-center" data-timestamp="1670117217">2022-12-04 01:26</td>
+    <td class="text-center">136</td>
+    <td class="text-center">37</td>
+    <td class="text-center">13520</td>
+  </tr>
+</tbody></table>`;
+
+test('parseHtmlPage and quotedQuery parse nyaa seeders HTML rows', () => {
+  expect(quotedQuery('No Game No Life')).toBe('"No Game No Life"');
+  expect(quotedQuery('No Game, No Life')).toBe('"No Game No Life"');
+  expect(quotedQuery('Overgeared')).toBe('Overgeared');
+  const rows = parseHtmlPage(SAMPLE_HTML, 'No Game No Life');
+  expect(rows.length).toBe(2);
+  expect(rows[0].torrentTitle).toBe('[Erai-raws] No Game No Life - 01 ~ 12 [1080p][Multiple Subtitle]');
+  expect(rows[0].infoHash).toBe('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+  expect(rows[0].fileSize).toBe('14.8 GiB');
+  expect(rows[0].seeders).toBe(16);
+  expect(rows[0].leechers).toBe(2);
+  expect(rows[0].trusted).toBe(true);
+  expect(rows[0].remake).toBe(false);
+  expect(rows[1].remake).toBe(true);
+  expect(rows[1].seeders).toBe(136);
+});
+
+test('finished show runs seeders HTML search and reserves batch slots past 50 Tier-A singles', async () => {
+  const prevFetch = globalThis.fetch;
+  const seenUrls: string[] = [];
+  const singles = Array.from({ length: 55 }, (_, i) => ({
+    title: `[Single${i}] No Game No Life - 01 [1080p]`,
+    pubDate: 'Wed, 01 Jan 2025 00:00:00 -0000',
+    infoHash: String(i + 1).padStart(40, '0'),
+    seeders: 1,
+  }));
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    seenUrls.push(url);
+    if (url.includes('anilist')) {
+      return new Response(JSON.stringify({
+        data: { Media: { id: 19815, episodes: 12, format: 'TV', status: 'FINISHED', startDate: { year: 2014 }, nextAiringEpisode: null, title: { romaji: 'No Game No Life', english: 'No Game, No Life' }, relations: { edges: [] } } },
+      }), { status: 200 });
+    }
+    if (url.includes('s=seeders')) {
+      return new Response(SAMPLE_HTML, { status: 200 });
+    }
+    return new Response(rss(singles), { status: 200 });
+  }) as typeof fetch;
+  try {
+    const results = await nyaa.batch({
+      anilistId: 19815,
+      titles: ['No Game No Life', 'No Game, No Life'],
+      episode: 1,
+      resolution: '1080p',
+      preferredLanguage: 'es',
+    } as never);
+    expect(seenUrls.some(u => u.includes('s=seeders') && u.includes('%22No%20Game%20No%20Life%22'))).toBe(true);
+    expect(results.length).toBe(50);
+    expect(results.some(r => r.torrentTitle === '[Erai-raws] No Game No Life - 01 ~ 12 [1080p][Multiple Subtitle]')).toBe(true);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 });

@@ -149,6 +149,8 @@ export interface TierContext {
   showYears: Set<number>;
   /** A movie or one-episode work: a release naming a season, a range or an episode above 1 is a series. */
   singleEpisode: boolean;
+  /** True when AniList marks the show FINISHED (completed series whose best multi-sub/batch packs may be years old). */
+  finished?: boolean;
   /** Numbers that are part of the show's name ("86", "Kaiju No. 8", "Conan Movie 27"), not episode markers. */
   titleNumbers: Set<number>;
 }
@@ -224,6 +226,7 @@ export async function buildTierContext(opts: TierOptions, facts?: ShowFacts | nu
     arcTokens: arcTokens(titles),
     showYears,
     singleEpisode,
+    finished: !!f?.finished,
     titleNumbers: titleNumbersOf(titles),
   };
 }

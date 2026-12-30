@@ -1,5 +1,17 @@
 # Changelog
 
+## 4.6.3 - 2026-12-30 (Kushro/Toko-own)
+
+- Nyaa: adds a quoted, seeders-sorted HTML search (`s=seeders&o=desc`) for finished/older series (or when RSS
+  page 1 has no exact match) so years-old well-seeded season batches and multi-sub releases such as
+  `[Erai-raws] No Game No Life - 01 ~ 12 [1080p][Multiple Subtitle]` are discovered instead of falling off the
+  75-item date-sorted RSS feed. Reserves up to 15 of the 50 result slots for top Tier B batches and prefers
+  multi-sub releases when a non-English subtitle language is requested.
+- AnimeTosho: also queries `aid=` season packs for finished series (not only when `eid=` comes back empty) and
+  reserves Tier B batch slots within the 30-result cap.
+- NekoBT: no longer discards covering batch packs for episode requests and adds a bare-title query to surface
+  batches alongside single-episode releases.
+
 ## 4.6.2 - 2026-11-15 (Kushro/Toko-own)
 
 - Nyaa: the numbered queries that complete a cut first page now run for every title whose page was cut (at most
